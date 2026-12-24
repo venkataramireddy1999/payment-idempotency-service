@@ -20,31 +20,70 @@ public interface IdempotencyRepository
 
     @Modifying
     @Query(
-        value = """
-            INSERT INTO idempotency_records (
-                wallet_id,
-                idempotency_key,
-                request_hash,
-                status,
-                created_at,
-                updated_at
-            )
-            VALUES (
-                :walletId,
-                :idempotencyKey,
-                :requestHash,
-                'PROCESSING',
-                CURRENT_TIMESTAMP,
-                CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (wallet_id, idempotency_key)
-            DO NOTHING
-            """,
-        nativeQuery = true
+            value = """
+        INSERT INTO idempotency_records (
+            wallet_id,
+            idempotency_key,
+            request_hash,
+            hash_version,
+            status,
+            created_at,
+            updated_at,
+            expires_at
+        )
+        VALUES (
+            :walletId,
+            :idempotencyKey,
+            :requestHash,
+            :hashVersion,
+            'PROCESSING',
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP
+                + (:retentionHours * INTERVAL '1 hour')
+        )
+        ON CONFLICT (wallet_id, idempotency_key)
+        DO NOTHING
+        """,
+            nativeQuery = true
     )
     int claimIdempotencyKey(
-            @Param("walletId") Long walletId,
-            @Param("idempotencyKey") String idempotencyKey,
-            @Param("requestHash") String requestHash
+
+            @Param("walletId")
+            Long walletId,
+
+            @Param("idempotencyKey")
+            String idempotencyKey,
+
+            @Param("requestHash")
+            String requestHash,
+
+            @Param("hashVersion")
+            int hashVersion,
+
+            @Param("retentionHours")
+            long retentionHours
+    );
+
+
+    @Modifying
+    @Query(
+            value = """
+        DELETE FROM idempotency_records
+        WHERE id IN (
+            SELECT id
+            FROM idempotency_records
+            WHERE expires_at IS NOT NULL
+              AND expires_at < CURRENT_TIMESTAMP
+              AND status = 'COMPLETED'
+            ORDER BY expires_at
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+        )
+        """,
+            nativeQuery = true
+    )
+    int deleteExpiredRecords(
+            @Param("batchSize") int batchSize
     );
 }

@@ -85,4 +85,13 @@ public class IdempotencyRecord {
     )
     private LocalDateTime updatedAt;
 
+    @Column(
+            name = "hash_version",
+            nullable = false
+    )
+    private Integer hashVersion;
+
+    @Column(name = "expires_at")
+    private LocalDateTime expiresAt;
+
 }

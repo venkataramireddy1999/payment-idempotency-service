@@ -4,6 +4,7 @@ import dev.nonsyncbobbal.payment_idempotency_service.dto.PaymentRequest;
 import dev.nonsyncbobbal.payment_idempotency_service.dto.PaymentResponse;
 import dev.nonsyncbobbal.payment_idempotency_service.dto.WalletRequest;
 import dev.nonsyncbobbal.payment_idempotency_service.dto.WalletResponse;
+import dev.nonsyncbobbal.payment_idempotency_service.dto.internal.NormalizedPaymentRequest;
 import dev.nonsyncbobbal.payment_idempotency_service.entity.IdempotencyRecord;
 import dev.nonsyncbobbal.payment_idempotency_service.entity.Payment;
 import dev.nonsyncbobbal.payment_idempotency_service.entity.Wallet;
@@ -16,8 +17,10 @@ import dev.nonsyncbobbal.payment_idempotency_service.exception.WalletNotFoundExc
 import dev.nonsyncbobbal.payment_idempotency_service.repository.IdempotencyRepository;
 import dev.nonsyncbobbal.payment_idempotency_service.repository.PaymentRepository;
 import dev.nonsyncbobbal.payment_idempotency_service.repository.WalletRepository;
+import dev.nonsyncbobbal.payment_idempotency_service.util.PaymentRequestNormalizer;
 import dev.nonsyncbobbal.payment_idempotency_service.util.RequestHashUtil;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -36,6 +39,9 @@ public class PaymentService {
     private final PaymentRepository paymentRepository;
 
     private final IdempotencyRepository idempotencyRepository;
+
+    @Value("${app.idempotency.retention-hours:168}")
+    private long retentionHours;
 
     @Transactional
     public WalletResponse createWallet(WalletRequest request) {
@@ -79,10 +85,8 @@ public class PaymentService {
             PaymentRequest request,
             String idempotencyKey) {
 
-        // Step 1: Validate idempotency key
         validateIdempotencyKey(idempotencyKey);
 
-        // Step 2: Validate amount
         if (request.amount().compareTo(BigDecimal.ZERO) <= 0) {
 
             throw new ResponseStatusException(
@@ -91,7 +95,13 @@ public class PaymentService {
             );
         }
 
-        // Step 3: Verify wallet exists
+        if (retentionHours <= 0) {
+
+            throw new IllegalStateException(
+                    "Retention period must be positive"
+            );
+        }
+
         if (!walletRepository.existsById(request.walletId())) {
 
             throw new WalletNotFoundException(
@@ -99,19 +109,23 @@ public class PaymentService {
             );
         }
 
-        // Step 4: Generate request fingerprint
-        String requestHash =
-                RequestHashUtil.generateHash(request);
+        int currentVersion = RequestHashUtil.CURRENT_VERSION;
 
-        // Step 5: Attempt atomic key reservation
+        String requestHash =
+                RequestHashUtil.generateHash(
+                        request,
+                        currentVersion
+                );
+
         int insertedRows =
                 idempotencyRepository.claimIdempotencyKey(
                         request.walletId(),
                         idempotencyKey,
-                        requestHash
+                        requestHash,
+                        currentVersion,
+                        retentionHours
                 );
 
-        // Step 6: Retrieve idempotency record
         IdempotencyRecord record =
                 idempotencyRepository
                         .findByWallet_IdAndIdempotencyKey(
@@ -124,19 +138,22 @@ public class PaymentService {
                                 )
                         );
 
-        // Step 7: Handle duplicate request
         if (insertedRows == 0) {
 
             return handleDuplicateRequest(
                     record,
-                    requestHash
+                    request
             );
         }
 
-        // Step 8: Process new payment
-        return processNewPayment(request, record);
-    }
+        NormalizedPaymentRequest normalizedRequest =
+                PaymentRequestNormalizer.normalize(request);
 
+        return processNewPayment(
+                normalizedRequest,
+                record
+        );
+    }
     @Transactional(readOnly = true)
     public PaymentResponse getPaymentById(Long paymentId) {
 
@@ -198,10 +215,9 @@ public class PaymentService {
     }
 
     private PaymentResponse processNewPayment(
-            PaymentRequest request,
+            NormalizedPaymentRequest request,
             IdempotencyRecord record) {
 
-        // Step 1: Fetch wallet
         Wallet wallet = walletRepository
                 .findById(request.walletId())
                 .orElseThrow(
@@ -210,11 +226,8 @@ public class PaymentService {
                         )
                 );
 
-        // Step 2: Normalize amount
-        BigDecimal amount = request.amount()
-                .setScale(2, RoundingMode.UNNECESSARY);
+        BigDecimal amount = request.amount();
 
-        // Step 3: Check available balance
         if (wallet.getBalance().compareTo(amount) < 0) {
 
             throw new InsufficientBalanceException(
@@ -222,47 +235,47 @@ public class PaymentService {
             );
         }
 
-        // Step 4: Deduct balance
         BigDecimal remainingBalance =
                 wallet.getBalance().subtract(amount);
 
         wallet.setBalance(remainingBalance);
 
-        // Step 5: Create payment record
         Payment payment = Payment.builder()
                 .wallet(wallet)
                 .amount(amount)
-                .description(request.description().strip())
+                .description(request.description())
                 .status(PaymentStatus.SUCCESS)
                 .build();
 
-        // Step 6: Save payment
         Payment savedPayment =
                 paymentRepository.save(payment);
 
-        // Step 7: Associate payment with idempotency key
         record.setPayment(savedPayment);
 
-        // Step 8: Mark request completed
         record.setStatus(IdempotencyStatus.COMPLETED);
 
-        // Step 9: Return response
         return mapToPaymentResponse(savedPayment);
     }
 
     private PaymentResponse handleDuplicateRequest(
             IdempotencyRecord record,
-            String requestHash) {
+            PaymentRequest request) {
 
-        // Step 1: Compare request fingerprints
-        if (!record.getRequestHash().equals(requestHash)) {
+        int originalVersion = record.getHashVersion();
+
+        String incomingHash =
+                RequestHashUtil.generateHash(
+                        request,
+                        originalVersion
+                );
+
+        if (!record.getRequestHash().equals(incomingHash)) {
 
             throw new IdempotencyConflictException(
                     "Idempotency key already used with different request data"
             );
         }
 
-        // Step 2: Verify processing status
         if (record.getStatus() != IdempotencyStatus.COMPLETED) {
 
             throw new IdempotencyConflictException(
@@ -270,7 +283,6 @@ public class PaymentService {
             );
         }
 
-        // Step 3: Fetch original payment
         Payment existingPayment = record.getPayment();
 
         if (existingPayment == null) {
@@ -280,7 +292,6 @@ public class PaymentService {
             );
         }
 
-        // Step 4: Return original payment result
         return mapToPaymentResponse(existingPayment);
     }
 }
