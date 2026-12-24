@@ -20,6 +20,7 @@ import dev.nonsyncbobbal.payment_idempotency_service.repository.WalletRepository
 import dev.nonsyncbobbal.payment_idempotency_service.util.PaymentRequestNormalizer;
 import dev.nonsyncbobbal.payment_idempotency_service.util.RequestHashUtil;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -32,6 +33,7 @@ import java.util.List;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class PaymentService {
 
     private final WalletRepository walletRepository;
@@ -85,8 +87,15 @@ public class PaymentService {
             PaymentRequest request,
             String idempotencyKey) {
 
+        log.info(
+                "Processing payment for walletId={}",
+                request.walletId()
+        );
+
+        // Step 1: Validate idempotency key
         validateIdempotencyKey(idempotencyKey);
 
+        // Step 2: Validate amount
         if (request.amount().compareTo(BigDecimal.ZERO) <= 0) {
 
             throw new ResponseStatusException(
@@ -102,13 +111,7 @@ public class PaymentService {
             );
         }
 
-        if (!walletRepository.existsById(request.walletId())) {
-
-            throw new WalletNotFoundException(
-                    request.walletId()
-            );
-        }
-
+        // Step 3: Generate request fingerprint
         int currentVersion = RequestHashUtil.CURRENT_VERSION;
 
         String requestHash =
@@ -117,6 +120,21 @@ public class PaymentService {
                         currentVersion
                 );
 
+        // Step 4: Acquire pessimistic wallet lock
+        Wallet wallet = walletRepository
+                .findByIdForUpdate(request.walletId())
+                .orElseThrow(
+                        () -> new WalletNotFoundException(
+                                request.walletId()
+                        )
+                );
+
+        log.debug(
+                "Pessimistic wallet lock acquired for walletId={}",
+                wallet.getId()
+        );
+
+        // Step 5: Claim idempotency key
         int insertedRows =
                 idempotencyRepository.claimIdempotencyKey(
                         request.walletId(),
@@ -126,6 +144,7 @@ public class PaymentService {
                         retentionHours
                 );
 
+        // Step 6: Retrieve idempotency record
         IdempotencyRecord record =
                 idempotencyRepository
                         .findByWallet_IdAndIdempotencyKey(
@@ -138,7 +157,13 @@ public class PaymentService {
                                 )
                         );
 
+        // Step 7: Handle duplicate request
         if (insertedRows == 0) {
+
+            log.info(
+                    "Existing idempotency record found for walletId={}",
+                    request.walletId()
+            );
 
             return handleDuplicateRequest(
                     record,
@@ -146,14 +171,24 @@ public class PaymentService {
             );
         }
 
+        log.info(
+                "New payment request accepted for walletId={}",
+                request.walletId()
+        );
+
+        // Step 8: Normalize payment request
         NormalizedPaymentRequest normalizedRequest =
                 PaymentRequestNormalizer.normalize(request);
 
+        // Step 9: Process payment using locked wallet
         return processNewPayment(
                 normalizedRequest,
-                record
+                record,
+                wallet
         );
     }
+
+
     @Transactional(readOnly = true)
     public PaymentResponse getPaymentById(Long paymentId) {
 
@@ -216,18 +251,13 @@ public class PaymentService {
 
     private PaymentResponse processNewPayment(
             NormalizedPaymentRequest request,
-            IdempotencyRecord record) {
+            IdempotencyRecord record,
+            Wallet wallet) {
 
-        Wallet wallet = walletRepository
-                .findById(request.walletId())
-                .orElseThrow(
-                        () -> new WalletNotFoundException(
-                                request.walletId()
-                        )
-                );
-
+        // Step 1: Get normalized amount
         BigDecimal amount = request.amount();
 
+        // Step 2: Check available balance
         if (wallet.getBalance().compareTo(amount) < 0) {
 
             throw new InsufficientBalanceException(
@@ -235,11 +265,13 @@ public class PaymentService {
             );
         }
 
+        // Step 3: Deduct balance
         BigDecimal remainingBalance =
                 wallet.getBalance().subtract(amount);
 
         wallet.setBalance(remainingBalance);
 
+        // Step 4: Create payment
         Payment payment = Payment.builder()
                 .wallet(wallet)
                 .amount(amount)
@@ -247,13 +279,16 @@ public class PaymentService {
                 .status(PaymentStatus.SUCCESS)
                 .build();
 
+        // Step 5: Save payment
         Payment savedPayment =
                 paymentRepository.save(payment);
 
+        // Step 6: Complete idempotency record
         record.setPayment(savedPayment);
 
         record.setStatus(IdempotencyStatus.COMPLETED);
 
+        // Step 7: Return response
         return mapToPaymentResponse(savedPayment);
     }
 

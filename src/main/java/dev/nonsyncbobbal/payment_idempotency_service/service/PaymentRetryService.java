@@ -7,9 +7,8 @@ import dev.nonsyncbobbal.payment_idempotency_service.exception.PaymentRetryExhau
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
-import org.springframework.dao
-        .OptimisticLockingFailureException;
-
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 
 import java.util.concurrent.ThreadLocalRandom;
@@ -37,12 +36,23 @@ public class PaymentRetryService {
 
             try {
 
-                return paymentService.processPayment(
-                        request,
-                        idempotencyKey
+                PaymentResponse response =
+                        paymentService.processPayment(
+                                request,
+                                idempotencyKey
+                        );
+
+                log.info(
+                        "Payment request completed. paymentId={}, walletId={}, attempt={}",
+                        response.paymentId(),
+                        response.walletId(),
+                        attempt
                 );
 
-            } catch (OptimisticLockingFailureException ex) {
+                return response;
+
+            } catch (OptimisticLockingFailureException |
+                     PessimisticLockingFailureException ex) {
 
                 log.warn(
                         "Optimistic locking conflict for wallet {}. Attempt {} of {}",
