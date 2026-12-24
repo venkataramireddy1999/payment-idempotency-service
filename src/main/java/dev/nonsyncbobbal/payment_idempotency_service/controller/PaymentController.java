@@ -4,6 +4,7 @@ import dev.nonsyncbobbal.payment_idempotency_service.dto.PaymentRequest;
 import dev.nonsyncbobbal.payment_idempotency_service.dto.PaymentResponse;
 import dev.nonsyncbobbal.payment_idempotency_service.dto.WalletRequest;
 import dev.nonsyncbobbal.payment_idempotency_service.dto.WalletResponse;
+import dev.nonsyncbobbal.payment_idempotency_service.service.PaymentRetryService;
 import dev.nonsyncbobbal.payment_idempotency_service.service.PaymentService;
 
 import jakarta.validation.Valid;
@@ -22,6 +23,8 @@ import java.util.List;
 public class PaymentController {
 
     private final PaymentService paymentService;
+
+    private final PaymentRetryService paymentRetryService;
 
     @PostMapping("/wallets")
     public ResponseEntity<WalletResponse> createWallet(
@@ -58,7 +61,7 @@ public class PaymentController {
             @RequestBody PaymentRequest request) {
 
         PaymentResponse response =
-                paymentService.processPayment(
+                paymentRetryService.processPaymentWithRetry(
                         request,
                         idempotencyKey
                 );
